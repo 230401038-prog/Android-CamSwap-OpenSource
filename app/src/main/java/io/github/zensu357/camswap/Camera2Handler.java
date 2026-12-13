@@ -1,6 +1,8 @@
 package io.github.zensu357.camswap;
 
+import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.os.Build;
 import android.os.Handler;
@@ -16,13 +18,28 @@ import io.github.zensu357.camswap.utils.HookUtils;
 import io.github.zensu357.camswap.utils.VideoManager;
 import io.github.zensu357.camswap.utils.LogUtil;
 
-/**
- * Camera2 Hook 处理器 —— 已原生化为 API 101 interceptor chain 风格。
- * <p>
- * 不再依赖 {@code api101.compat.*} 兼容层，直接使用
- * {@code Api101Runtime.requireModule().hook(method).intercept(chain -> ...)}。
- */
 public class Camera2Handler implements ICameraHandler {
+
+    // Penanda apakah kamera yang sedang dibuka adalah kamera depan
+    public static volatile boolean isFrontCamera = false;
+
+    private static boolean checkIsFrontCamera(Object cameraManagerObj, Object cameraIdObj) {
+        if (!(cameraManagerObj instanceof CameraManager) || !(cameraIdObj instanceof String)) {
+            return false;
+        }
+        try {
+            CameraManager manager = (CameraManager) cameraManagerObj;
+            String cameraId = (String) cameraIdObj;
+            CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
+            Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
+            boolean front = (facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT);
+            LogUtil.log("【CS】【Camera2】openCamera ID=" + cameraId + " -> " + (front ? "FRONT (Hook aktif)" : "BACK/OTHER (Bypass)"));
+            return front;
+        } catch (Throwable t) {
+            LogUtil.log("【CS】【Camera2】Gagal mengecek LENS_FACING: " + t);
+            return false;
+        }
+    }
 
     @Override
     public void init(final Api101PackageContext packageContext) {
@@ -36,10 +53,6 @@ public class Camera2Handler implements ICameraHandler {
         hookRemoveTarget(classLoader, packageName);
         hookBuild(classLoader, packageName);
 
-        // Pre-install session hooks on CameraDeviceImpl (framework internal class).
-        // This ensures createCaptureSession interception works even if
-        // the onOpened hook on obfuscated StateCallback classes doesn't fire
-        // (due to ART optimization preventing hook on app-level classes).
         try {
             Class<?> deviceImplClass = Class.forName(
                     "android.hardware.camera2.impl.CameraDeviceImpl", false, classLoader);
@@ -52,7 +65,6 @@ public class Camera2Handler implements ICameraHandler {
 
     // ================================================================
     // 1. CameraManager.openCamera(String, StateCallback, Handler)
-    //    before-only: 记录 state callback 类 + 触发初始化
     // ================================================================
     private void hookOpenCamera3Arg(ClassLoader classLoader, String packageName) {
         try {
@@ -62,7 +74,8 @@ public class Camera2Handler implements ICameraHandler {
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 Object[] args = toArgs(chain.getArgs());
                 try {
-                    if (args[1] != null) {
+                    isFrontCamera = checkIsFrontCamera(chain.getThisObject(), args[0]);
+                    if (isFrontCamera && args[1] != null) {
                         HookMain.c2_state_cb = (CameraDevice.StateCallback) args[1];
                         HookMain.c2_state_callback = args[1].getClass();
                         File file = HookGuards.resolveVideoFile(true);
@@ -84,7 +97,6 @@ public class Camera2Handler implements ICameraHandler {
 
     // ================================================================
     // 2. CameraManager.openCamera(String, Executor, StateCallback)
-    //    before-only: 记录 state callback 类 (API 28+)
     // ================================================================
     private void hookOpenCameraExecutor(ClassLoader classLoader, String packageName) {
         try {
@@ -94,7 +106,8 @@ public class Camera2Handler implements ICameraHandler {
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 Object[] args = toArgs(chain.getArgs());
                 try {
-                    if (args[2] != null) {
+                    isFrontCamera = checkIsFrontCamera(chain.getThisObject(), args[0]);
+                    if (isFrontCamera && args[2] != null) {
                         HookMain.c2_state_cb = (CameraDevice.StateCallback) args[2];
                         HookMain.c2_state_callback = args[2].getClass();
                         File file = HookGuards.resolveVideoFile(true);
@@ -116,7 +129,6 @@ public class Camera2Handler implements ICameraHandler {
 
     // ================================================================
     // 3. CaptureRequest.Builder.addTarget(Surface)
-    //    before-only: surface 替换逻辑
     // ================================================================
     private void hookAddTarget(ClassLoader classLoader, String packageName) {
         try {
@@ -126,6 +138,9 @@ public class Camera2Handler implements ICameraHandler {
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 Object[] args = toArgs(chain.getArgs());
                 try {
+                    if (!isFrontCamera) {
+                        return chain.proceed(args);
+                    }
                     if (args[0] == null || chain.getThisObject() == null) {
                         return chain.proceed(args);
                     }
@@ -190,7 +205,6 @@ public class Camera2Handler implements ICameraHandler {
 
     // ================================================================
     // 4. CaptureRequest.Builder.removeTarget(Surface)
-    //    before-only: 清理 surface 引用
     // ================================================================
     private void hookRemoveTarget(ClassLoader classLoader, String packageName) {
         try {
@@ -200,7 +214,7 @@ public class Camera2Handler implements ICameraHandler {
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 Object[] args = toArgs(chain.getArgs());
                 try {
-                    if (args[0] != null && chain.getThisObject() != null
+                    if (isFrontCamera && args[0] != null && chain.getThisObject() != null
                             && !HookGuards.shouldBypass(packageName, HookGuards.getCurrentVideoFile())
                             && !HookMain.camera2Hook.isCurrentSessionBypassed()) {
                         LogUtil.log("【CS】【removeTarget】移除目标Surface: " + args[0]);
@@ -218,7 +232,6 @@ public class Camera2Handler implements ICameraHandler {
 
     // ================================================================
     // 5. CaptureRequest.Builder.build()
-    //    before-only: 触发播放
     // ================================================================
     private void hookBuild(ClassLoader classLoader, String packageName) {
         try {
@@ -227,6 +240,9 @@ public class Camera2Handler implements ICameraHandler {
                     "build");
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 try {
+                    if (!isFrontCamera) {
+                        return chain.proceed(toArgs(chain.getArgs()));
+                    }
                     Object thisObject = chain.getThisObject();
                     boolean isNewBuilder = thisObject != null
                             && !thisObject.equals(HookMain.camera2Hook.captureBuilder);

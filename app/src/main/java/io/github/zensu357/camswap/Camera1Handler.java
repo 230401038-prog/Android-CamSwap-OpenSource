@@ -25,17 +25,25 @@ import io.github.zensu357.camswap.utils.LogUtil;
 public class Camera1Handler implements ICameraHandler {
     private static final Set<String> hookedPreviewCallbackClasses = Collections
             .newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    // Menyimpan instance Camera yang dibuka khusus sebagai kamera depan
+    private static final Set<Camera> frontCameras = Collections
+            .newSetFromMap(new ConcurrentHashMap<Camera, Boolean>());
     private static final Object previewFrameLock = new Object();
     private static final long PREVIEW_FRAME_WAIT_MS = 100L;
     private static volatile boolean previewRunning;
     private static volatile boolean originalPreview;
     private static Camera1Handler activeHandler;
 
+    private static boolean isFrontCamera(Object cameraObj) {
+        return cameraObj instanceof Camera && frontCameras.contains(cameraObj);
+    }
+
     @Override
     public void init(final Api101PackageContext packageContext) {
         activeHandler = this;
         final ClassLoader classLoader = packageContext.classLoader;
         final String packageName = packageContext.packageName;
+        hookOpen(classLoader);
         hookSetPreviewTexture(classLoader, packageName);
         hookStartPreview(classLoader, packageName);
         hookSetPreviewDisplay(classLoader, packageName);
@@ -49,9 +57,37 @@ public class Camera1Handler implements ICameraHandler {
         hookTakePicture(classLoader);
     }
 
+    // Mencegat Camera.open(int cameraId) untuk mendeteksi kamera depan
+    private void hookOpen(ClassLoader classLoader) {
+        hookCameraMethod(classLoader, "open", new Class<?>[] { int.class }, chain -> {
+            Object[] args = toArgs(chain.getArgs());
+            Object result = chain.proceed(args);
+            try {
+                if (result instanceof Camera && args.length > 0 && args[0] instanceof Integer) {
+                    int cameraId = (int) args[0];
+                    Camera.CameraInfo info = new Camera.CameraInfo();
+                    Camera.getCameraInfo(cameraId, info);
+                    if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
+                        frontCameras.add((Camera) result);
+                        LogUtil.log("【CS】Terdeteksi kamera depan (ID: " + cameraId + "), hook diaktifkan.");
+                    } else {
+                        frontCameras.remove((Camera) result);
+                        LogUtil.log("【CS】Terdeteksi kamera belakang (ID: " + cameraId + "), melewati hook.");
+                    }
+                }
+            } catch (Throwable t) {
+                LogUtil.log("【CS】hookOpen 异常: " + t);
+            }
+            return result;
+        });
+    }
+
     private void hookSetPreviewTexture(ClassLoader classLoader, String packageName) {
         hookCameraMethod(classLoader, "setPreviewTexture", new Class<?>[] { SurfaceTexture.class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
+            if (!isFrontCamera(chain.getThisObject())) {
+                return chain.proceed(args);
+            }
             try {
                 if (HookMain.origin_preview_camera == null
                         || !HookMain.origin_preview_camera.equals(chain.getThisObject())) {
@@ -109,6 +145,9 @@ public class Camera1Handler implements ICameraHandler {
     private void hookStartPreview(ClassLoader classLoader, String packageName) {
         hookCameraMethod(classLoader, "startPreview", new Class<?>[0], chain -> {
             Object[] args = toArgs(chain.getArgs());
+            if (!isFrontCamera(chain.getThisObject())) {
+                return chain.proceed(args);
+            }
             try {
                 File file = HookGuards.getCurrentVideoFile();
                 if (!HookGuards.shouldBypass(packageName, file)) {
@@ -162,7 +201,7 @@ public class Camera1Handler implements ICameraHandler {
     public static synchronized void applyCameraSource() {
         boolean original = SwitchablePreview.useOriginalCamera();
         Camera camera = HookMain.start_preview_camera;
-        if (!previewRunning || camera == null || activeHandler == null || original == originalPreview) return;
+        if (!previewRunning || camera == null || !isFrontCamera(camera) || activeHandler == null || original == originalPreview) return;
         try {
             invokeCameraOrigin(camera, "stopPreview", new Class<?>[0]);
             HookMain.playerManager.releaseCamera1Resources();
@@ -200,6 +239,9 @@ public class Camera1Handler implements ICameraHandler {
     private void hookSetPreviewDisplay(ClassLoader classLoader, String packageName) {
         hookCameraMethod(classLoader, "setPreviewDisplay", new Class<?>[] { SurfaceHolder.class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
+            if (!isFrontCamera(chain.getThisObject())) {
+                return chain.proceed(args);
+            }
             try {
                 LogUtil.log("【CS】添加Surfaceview预览");
                 File file = HookGuards.resolveVideoFile(true);
@@ -254,6 +296,9 @@ public class Camera1Handler implements ICameraHandler {
     private void hookCameraTakePicture(ClassLoader classLoader, Class<?>[] parameterTypes) {
         hookCameraMethod(classLoader, "takePicture", parameterTypes, chain -> {
             Object[] args = toArgs(chain.getArgs());
+            if (!isFrontCamera(chain.getThisObject())) {
+                return chain.proceed(args);
+            }
             if (handlePhotoFake((Camera) chain.getThisObject(), args)) {
                 return null;
             }
@@ -460,8 +505,6 @@ public class Camera1Handler implements ICameraHandler {
     }
 
     private byte[] buildJpegFromCurrentVideoFrame() {
-        // Stream mode: MediaMetadataRetriever cannot work with URLs.
-        // Try GL capture from renderer instead.
         if (VideoManager.isStreamMode()) {
             LogUtil.log("【CS】Camera1 流模式下跳过 MediaMetadataRetriever，尝试 GL 截帧");
             android.graphics.Bitmap glFrame = captureFrameFromGlRenderer();
@@ -545,6 +588,9 @@ public class Camera1Handler implements ICameraHandler {
     private void hookSetDisplayOrientation(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "setDisplayOrientation", new Class<?>[] { int.class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
+            if (!isFrontCamera(chain.getThisObject())) {
+                return chain.proceed(args);
+            }
             try {
                 int degrees = (int) args[0];
                 HookMain.mDisplayOrientation = degrees;
@@ -560,7 +606,7 @@ public class Camera1Handler implements ICameraHandler {
         hookCameraMethod(classLoader, "setPreviewCallbackWithBuffer",
                 new Class<?>[] { Camera.PreviewCallback.class }, chain -> {
                     Object[] args = toArgs(chain.getArgs());
-                    if (args[0] != null) {
+                    if (isFrontCamera(chain.getThisObject()) && args[0] != null) {
                         processCallbackRegistration(args[0]);
                     }
                     return chain.proceed(args);
@@ -570,7 +616,7 @@ public class Camera1Handler implements ICameraHandler {
     private void hookAddCallbackBuffer(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "addCallbackBuffer", new Class<?>[] { byte[].class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
-            if (args[0] != null) {
+            if (isFrontCamera(chain.getThisObject()) && args[0] != null) {
                 args[0] = new byte[((byte[]) args[0]).length];
             }
             return chain.proceed(args);
@@ -580,7 +626,7 @@ public class Camera1Handler implements ICameraHandler {
     private void hookSetPreviewCallback(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "setPreviewCallback", new Class<?>[] { Camera.PreviewCallback.class }, chain -> {
             Object[] args = toArgs(chain.getArgs());
-            if (args[0] != null) {
+            if (isFrontCamera(chain.getThisObject()) && args[0] != null) {
                 processCallbackRegistration(args[0]);
             }
             return chain.proceed(args);
@@ -591,7 +637,7 @@ public class Camera1Handler implements ICameraHandler {
         hookCameraMethod(classLoader, "setOneShotPreviewCallback", new Class<?>[] { Camera.PreviewCallback.class },
                 chain -> {
                     Object[] args = toArgs(chain.getArgs());
-                    if (args[0] != null) {
+                    if (isFrontCamera(chain.getThisObject()) && args[0] != null) {
                         processCallbackRegistration(args[0]);
                     }
                     return chain.proceed(args);
@@ -600,6 +646,9 @@ public class Camera1Handler implements ICameraHandler {
 
     private void hookStopPreview(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "stopPreview", new Class<?>[0], chain -> {
+            if (!isFrontCamera(chain.getThisObject())) {
+                return chain.proceed(toArgs(chain.getArgs()));
+            }
             previewRunning = false;
             LogUtil.log("【CS】Camera1 stopPreview，释放播放器资源");
             HookMain.playerManager.releaseCamera1Resources();
@@ -609,6 +658,13 @@ public class Camera1Handler implements ICameraHandler {
 
     private void hookRelease(ClassLoader classLoader) {
         hookCameraMethod(classLoader, "release", new Class<?>[0], chain -> {
+            Object thisObj = chain.getThisObject();
+            if (thisObj instanceof Camera) {
+                frontCameras.remove((Camera) thisObj);
+            }
+            if (!isFrontCamera(thisObj) && HookMain.origin_preview_camera != thisObj && HookMain.start_preview_camera != thisObj) {
+                return chain.proceed(toArgs(chain.getArgs()));
+            }
             previewRunning = false;
             originalPreview = false;
             LogUtil.log("【CS】Camera1 release，释放播放器资源");
@@ -639,10 +695,6 @@ public class Camera1Handler implements ICameraHandler {
         return HookUtils.toArgs(args);
     }
 
-    /**
-     * Hook onPreviewFrame to replace camera frame data with decoded video frames.
-     * Moved from HookMain.process_callback().
-     */
     private static void processCallbackRegistration(Object previewCallback) {
         Class<?> previewCallbackClass = previewCallback.getClass();
         if (!hookedPreviewCallbackClasses.add(previewCallbackClass.getName())) {
@@ -653,12 +705,13 @@ public class Camera1Handler implements ICameraHandler {
             method.setAccessible(true);
             Api101Runtime.requireModule().hook(method).intercept(chain -> {
                 Object[] args = toArgs(chain.getArgs());
-                if (SwitchablePreview.useOriginalCamera()
+                Camera localcam = (Camera) args[1];
+                if (!isFrontCamera(localcam)
+                        || SwitchablePreview.useOriginalCamera()
                         || HookGuards.shouldBypass(null, HookGuards.getCurrentVideoFile())) {
                     return chain.proceed(args);
                 }
                 try {
-                    Camera localcam = (Camera) args[1];
                     if (localcam.equals(HookMain.camera_onPreviewFrame)) {
                         awaitPreviewFrameBuffer();
                         if (HookMain.data_buffer != null) {

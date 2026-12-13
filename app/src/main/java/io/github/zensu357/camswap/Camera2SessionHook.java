@@ -272,7 +272,7 @@ public final class Camera2SessionHook {
     }
 
     public boolean isCurrentSessionBypassed() {
-        return bypassCurrentSession;
+        return bypassCurrentSession || !Camera2Handler.isFrontCamera;
     }
 
     private void setBypassCurrentSession(boolean bypass) {
@@ -326,7 +326,7 @@ public final class Camera2SessionHook {
                             LogUtil.log("【CS】onOpened 延迟获取 Provider 成功");
                         }
                     }
-                    if (HookGuards.shouldBypass(getCurrentPackageName(), file)) {
+                    if (!Camera2Handler.isFrontCamera || HookGuards.shouldBypass(getCurrentPackageName(), file)) {
                         return chain.proceed(args);
                     }
 
@@ -401,6 +401,9 @@ public final class Camera2SessionHook {
 
     /** Start video playback on all current surfaces. */
     public void startPlayback() {
+        if (!Camera2Handler.isFrontCamera) {
+            return;
+        }
         if (readerSurface == null && readerSurface1 == null
                 && previewSurface == null && previewSurface1 == null) {
             LogUtil.w("【CS】【SessionHook】【延迟播放】所有播放目标 Surface 均为 null，等待 addTarget 分发..."
@@ -536,7 +539,7 @@ public final class Camera2SessionHook {
     }
 
     private boolean shouldDriveYuvBridgeNow() {
-        return !isReleasing && yuvBridgeSessionReady;
+        return Camera2Handler.isFrontCamera && !isReleasing && yuvBridgeSessionReady;
     }
 
     public boolean shouldKeepYuvReaderSurfaceForCurrentPackage(Surface surface) {
@@ -1013,7 +1016,7 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] != null) {
-                        if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                        if (!Camera2Handler.isFrontCamera || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                             yuvBridgeSessionReady = false;
                             return chain.proceed(args);
                         }
@@ -1048,7 +1051,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[0] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (!Camera2Handler.isFrontCamera || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1082,7 +1085,7 @@ public final class Camera2SessionHook {
                 Object[] args = toArgs(chain.getArgs());
                 try {
                     if (args[0] != null) {
-                        if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                        if (!Camera2Handler.isFrontCamera || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                             yuvBridgeSessionReady = false;
                             return chain.proceed(args);
                         }
@@ -1117,7 +1120,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[1] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (!Camera2Handler.isFrontCamera || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1154,7 +1157,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[1] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (!Camera2Handler.isFrontCamera || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1189,7 +1192,7 @@ public final class Camera2SessionHook {
                     Object[] args = toArgs(chain.getArgs());
                     try {
                         if (args[0] != null) {
-                            if (HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
+                            if (!Camera2Handler.isFrontCamera || HookGuards.shouldBypass(getCurrentPackageName(), HookGuards.getCurrentVideoFile())) {
                                 yuvBridgeSessionReady = false;
                                 return chain.proceed(args);
                             }
@@ -1505,7 +1508,7 @@ public final class Camera2SessionHook {
     }
 
     public Image acquireFakeWhatsAppYuvImage(Object imageReader, Surface targetSurface) {
-        if (isReleasing || targetSurface == null) {
+        if (!Camera2Handler.isFrontCamera || isReleasing || targetSurface == null) {
             return null;
         }
         int width = 0;
@@ -2411,7 +2414,7 @@ public final class Camera2SessionHook {
     }
 
     public boolean replaceJpegImageIfNeeded(Object imageReader, Image image) {
-        if (imageReader == null || image == null) {
+        if (!Camera2Handler.isFrontCamera || imageReader == null || image == null) {
             return false;
         }
         try {
@@ -2453,7 +2456,7 @@ public final class Camera2SessionHook {
     private final Runnable yuvContinuousPumpRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!isYuvPumperRunning || isReleasing) {
+            if (!isYuvPumperRunning || isReleasing || !Camera2Handler.isFrontCamera) {
                 return;
             }
             long startMs = SystemClock.elapsedRealtime();
@@ -2474,7 +2477,7 @@ public final class Camera2SessionHook {
     };
 
     public void startContinuousYuvPumper() {
-        if (isYuvPumperRunning) return;
+        if (!Camera2Handler.isFrontCamera || isYuvPumperRunning) return;
         isYuvPumperRunning = true;
         ensureWhatsAppYuvPumpHandler();
         if (whatsappYuvPumpHandler != null) {
@@ -2508,7 +2511,7 @@ public final class Camera2SessionHook {
      * 纳秒级单调递增 PTS + 严格 RowStride 内存跨距对齐的 Direct YUV 帧注入
      */
     public boolean pumpDirectYuvFrame(Surface targetSurface) {
-        if (targetSurface == null || !targetSurface.isValid() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+        if (!Camera2Handler.isFrontCamera || targetSurface == null || !targetSurface.isValid() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return false;
         }
         MediaCodecYuvDecoder dec = yuvDecoder;
@@ -2679,7 +2682,7 @@ public final class Camera2SessionHook {
     }
 
     public void createOrPumpImage(Surface targetSurface) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
+        if (!Camera2Handler.isFrontCamera || Build.VERSION.SDK_INT < Build.VERSION_CODES.M)
             return;
         try {
             ImageWriter writer = imageWriterMap.get(targetSurface);
